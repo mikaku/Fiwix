@@ -25,16 +25,14 @@ static const char *pstate[] = {
 
 static void memory(void)
 {
-	char *buf;
+	char buf[PAGE_SIZE];
 
-	buf = (char *)kmalloc(PAGE_SIZE);
 	data_proc_meminfo(buf, 0);
 	printk("%s", buf);
 	printk("\n");
 	data_proc_buddyinfo(buf, 0);
 	printk("%s", buf);
 	printk("\n");
-	kfree((unsigned int)buf);
 }
 
 static void proc_list(void)
