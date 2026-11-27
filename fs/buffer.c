@@ -512,7 +512,7 @@ int gbread(struct device *d, struct blk_request *brh)
 					}
 					br = br->next_group;
 				}
-				return 1;
+				return -1;
 			}
 		}
 		br = br->next_group;
