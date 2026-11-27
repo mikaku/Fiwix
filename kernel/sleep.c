@@ -67,6 +67,10 @@ int sleep(void *address, int state)
 	struct proc **h;
 	int signum, i;
 
+	if(current->pid == IDLE) {
+		PANIC("%s() was called within IRQ context.\n", __FUNCTION__);
+	}
+
 	SAVE_FLAGS(flags); CLI();
 
 	/* return if it has signals */
