@@ -167,9 +167,6 @@ repeat:
 		if(!kstat.free_pages) {
 			sleep(&get_free_page, PROC_UNINTERRUPTIBLE);
 			if(!kstat.free_pages) {
-				if(kstat.pages_reclaimed) {
-					goto repeat;
-				}
 				/* definitely out of memory! (no more pages) */
 				printk("WARNING: %s(): out of memory and swapping is not implemented yet, sorry.\n", __FUNCTION__);
 				printk("%s(): pid %d ran out of memory. OOM killer needed!\n", __FUNCTION__, current->pid);
