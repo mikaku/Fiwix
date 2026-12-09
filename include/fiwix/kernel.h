@@ -97,7 +97,8 @@ struct kernel_stat {
 	int dirty_buffers;		/* dirty buffers (in KB) */
 	int nr_dirty_buffers;		/* current dirty buffers */
 	unsigned int random_seed;	/* next random seed */
-	int pages_reclaimed;		/* last pages reclaimed from buffer */
+	int buffers_reclaimed;		/* last number of buffers reclaimed */
+	int inodes_reclaimed;		/* last number of inodes reclaimed */
 	int nr_flocks;			/* current allocated file locks */
 
 	/* buddy_low algorithm statistics */

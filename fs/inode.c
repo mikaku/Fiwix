@@ -66,6 +66,10 @@ static struct inode *add_inode_to_pool(void)
 	inode_table->prev = i;
 	RESTORE_FLAGS(flags);
 	kstat.nr_inodes++;
+	/* now this inode can be reclaimed */
+	if(!kstat.inodes_reclaimed) {
+		kstat.inodes_reclaimed = -1;
+	}
 	return i;
 }
 
@@ -513,6 +517,10 @@ void reclaim_inodes(int buf_reclaimed)
 	int reclaimed;
 	unsigned int flags;
 
+	if(!kstat.inodes_reclaimed || buf_reclaimed == NR_BUF_RECLAIM) {
+		return;
+	}
+
 	reclaimed = 0;
 	for(;;) {
 		if((i = get_free_inode(NO_GROW))) {
@@ -534,10 +542,12 @@ void reclaim_inodes(int buf_reclaimed)
 	if(!reclaimed) {
 		printk("WARNING: %s(): no more inodes to reclaim!\n", __FUNCTION__);
 	}
+	kstat.inodes_reclaimed = reclaimed;
 }
 
 void inode_init(void)
 {
 	inode_table = inode_head = NULL;
 	memset_b(inode_hash_table, 0, inode_hash_table_size);
+	kstat.inodes_reclaimed = -1;
 }

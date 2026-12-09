@@ -27,6 +27,7 @@ struct buffer {
 	int flags;
 	char *data;			/* block contents */
 	unsigned int mark;		/* a mark to identify a buffer */
+	char sibslocked;		/* number of siblings locked */
 	struct buffer *prev;
 	struct buffer *next;
 	struct buffer *prev_hash;
@@ -37,6 +38,8 @@ struct buffer {
 	struct buffer *next_dirty;
 	struct buffer *firstborn;
 	struct buffer *next_sibling;
+	struct buffer *prev_firstborn;
+	struct buffer *next_firstborn;
 };
 extern struct buffer *buffer_table;
 extern struct buffer **buffer_hash_table;

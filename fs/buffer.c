@@ -30,8 +30,9 @@ struct buffer *buffer_table;		/* buffer pool */
 struct buffer **buffer_hash_table;
 
 /* [0] = 1KB, [1] = 2KB, [2] = unused, [3] = 4KB */
-struct buffer *buffer_head[4];		/* heads of free list */
-struct buffer *buffer_dirty_head[4];	/* heads of dirty list */
+struct buffer *buffer_head[4];			/* heads of free list */
+struct buffer *buffer_dirty_head[4];		/* heads of dirty list */
+struct buffer *buffer_firstborn_head[4];	/* heads of firstborn list */
 
 static struct resource sync_resource = { 0, 0 };
 
@@ -52,6 +53,10 @@ static struct buffer *add_buffer_to_pool(void)
 	}
 	buffer_table->prev = buf;
 	kstat.nr_buffers++;
+	/* now this buffer can be reclaimed */
+	if(!kstat.buffers_reclaimed) {
+		kstat.buffers_reclaimed = -1;
+	}
 	return buf;
 }
 
@@ -59,14 +64,14 @@ static void del_buffer_from_pool(struct buffer *buf)
 {
 	struct buffer *tmp;
 
-	tmp = buf;
-
 	if(!buf->next && !buf->prev) {
 		kfree((unsigned int)buf);
 		kstat.nr_buffers--;
 		buffer_table = NULL;
 		return;
 	}
+
+	tmp = buf;
 
 	if(buf->next) {
 		buf->next->prev = buf->prev;
@@ -190,6 +195,53 @@ static void remove_from_dirty_list(struct buffer *buf)
 	kstat.nr_dirty_buffers--;
 }
 
+static void append_to_firstborn_list(struct buffer *buf)
+{
+	struct buffer *h;
+	int index;
+
+	index = BUFHEAD_INDEX(buf->size);
+	h = buffer_firstborn_head[index];
+
+	if(!h) {
+		buffer_firstborn_head[index] = buf;
+		h = buffer_firstborn_head[index];
+	} else {
+		buf->prev_firstborn = h->prev_firstborn;
+		h->prev_firstborn->next_firstborn = buf;
+	}
+	h->prev_firstborn = buf;
+}
+
+static void remove_from_firstborn_list(struct buffer *buf)
+{
+	struct buffer *h;
+	int index;
+
+	index = BUFHEAD_INDEX(buf->size);
+	h = buffer_firstborn_head[index];
+
+	if(!h) {
+		return;
+	}
+
+	if(buf->next_firstborn) {
+		buf->next_firstborn->prev_firstborn = buf->prev_firstborn;
+	}
+	if(buf->prev_firstborn) {
+		if(buf != h) {
+			buf->prev_firstborn->next_firstborn = buf->next_firstborn;
+		}
+	}
+	if(!buf->next_firstborn) {
+		h->prev_firstborn = buf->prev_firstborn;
+	}
+	if(buf == h) {
+		buffer_firstborn_head[index] = buf->next_firstborn;
+	}
+	buf->prev_firstborn = buf->next_firstborn = NULL;
+}
+
 static void insert_on_free_list(struct buffer *buf)
 {
 	struct buffer *h;
@@ -281,6 +333,9 @@ static void buffer_wait(struct buffer *buf)
 		RESTORE_FLAGS(flags);
 	}
 	buf->flags |= BUFFER_LOCKED;
+	if(buf->firstborn) {
+		buf->firstborn->sibslocked++;
+	}
 	RESTORE_FLAGS(flags);
 }
 
@@ -305,8 +360,8 @@ static struct buffer *create_buffers(int size)
 			break;
 		}
 		if(prev) {
-			brelse(prev);
 			prev->next_sibling = buf;
+			brelse(prev);
 		}
 		buf->data = data + (n * size);
 		buf->size = size;
@@ -315,11 +370,15 @@ static struct buffer *create_buffers(int size)
 		prev = buf;
 		if(!first) {
 			first = buf;
+			append_to_firstborn_list(buf);
 		}
 	}
 	buf = buf ? buf : prev;
 	if(buf) {
 		buf->flags |= BUFFER_LOCKED;
+		if(buf->firstborn) {
+			buf->firstborn->sibslocked++;
+		}
 	}
 	return buf;
 }
@@ -328,23 +387,20 @@ static struct buffer *get_free_buffer(int mode, int size)
 {
 	unsigned int flags;
 	struct buffer *buf;
-	int index, min;
+	int index;
 
 	index = BUFHEAD_INDEX(size);
 	buf = buffer_head[index];
 
 	/*
-	 * We check buf->dev to see if this buffer has been already used
-	 * and, if so, then we know that there aren't more unused buffers,
-	 * so let's try to create new ones instead of reusing them.
+	 * Check whether buf->dev indicates that this buffer has already been
+	 * used. If it has, there are no unused buffers left, so try creating
+	 * new ones instead of reusing existing buffers.
 	 */
 	if(!buf || (buf && buf->dev)) {
 		if(mode == GROW_IF_NEEDED) {
-			min = (kstat.total_mem_pages * FREE_PAGES_RATIO) / 100;
-			if(kstat.free_pages > min) {
-				if((buf = create_buffers(size))) {
-					return buf;
-				}
+			if((buf = create_buffers(size))) {
+				return buf;
 			}
 		}
 	}
@@ -366,6 +422,9 @@ static struct buffer *get_free_buffer(int mode, int size)
 
 	remove_from_free_list(buf);
 	buf->flags |= BUFFER_LOCKED;
+	if(buf->firstborn) {
+		buf->firstborn->sibslocked++;
+	}
 
 	RESTORE_FLAGS(flags);
 	return buf;
@@ -395,6 +454,43 @@ static struct buffer *get_dirty_buffer(int size)
 	}
 
 	remove_from_dirty_list(buf);
+	buf->flags |= BUFFER_LOCKED;
+	if(buf->firstborn) {
+		buf->firstborn->sibslocked++;
+	}
+
+	RESTORE_FLAGS(flags);
+	return buf;
+}
+
+static struct buffer *get_firstborn_buffer(int size, int mark)
+{
+	unsigned int flags;
+	struct buffer *buf;
+	int index;
+
+	index = BUFHEAD_INDEX(size);
+
+	for(;;) {
+		SAVE_FLAGS(flags); CLI();
+		if(!(buf = buffer_firstborn_head[index])) {
+			/* no buffers in this firstborn list */
+			RESTORE_FLAGS(flags);
+			return NULL;
+		}
+		if(buf->mark == mark) {
+			buf->mark = 0;
+			RESTORE_FLAGS(flags);
+			return NULL;
+		}
+		if(!(buf->flags & BUFFER_LOCKED)) {
+			break;
+		}
+		RESTORE_FLAGS(flags);
+		return NULL;
+	}
+	remove_from_firstborn_list(buf);
+	remove_from_free_list(buf);
 	buf->flags |= BUFFER_LOCKED;
 
 	RESTORE_FLAGS(flags);
@@ -455,6 +551,9 @@ static struct buffer *getblk(__dev_t dev, __blk_t block, int size)
 				continue;
 			}
 			buf->flags |= BUFFER_LOCKED;
+			if(buf->firstborn) {
+				buf->firstborn->sibslocked++;
+			}
 			remove_from_free_list(buf);
 			RESTORE_FLAGS(flags);
 			return buf;
@@ -463,6 +562,9 @@ static struct buffer *getblk(__dev_t dev, __blk_t block, int size)
 		if(!(buf = get_free_buffer(GROW_IF_NEEDED, size))) {
 			wakeup(&kswapd);
 			sleep(&get_free_buffer, PROC_UNINTERRUPTIBLE);
+			if(!kstat.inodes_reclaimed) {
+				return NULL;
+			}
 			continue;
 		}
 
@@ -564,7 +666,12 @@ void brelse(struct buffer *buf)
 	}
 
 	insert_on_free_list(buf);
-	buf->flags &= ~BUFFER_LOCKED;
+	if(buf->flags & BUFFER_LOCKED) {
+		if(buf->firstborn) {
+			buf->firstborn->sibslocked--;
+		}
+		buf->flags &= ~BUFFER_LOCKED;
+	}
 
 	RESTORE_FLAGS(flags);
 
@@ -575,10 +682,9 @@ void brelse(struct buffer *buf)
 void sync_buffers(__dev_t dev)
 {
 	struct buffer *buf, *first;
-	int flushed, size;
+	int size;
 
 	lock_resource(&sync_resource);
-	flushed = 0;
 	for(size = BLKSIZE_1K; size <= PAGE_SIZE; size <<= 1) {
 		first = NULL;
 		for(;;) {
@@ -588,16 +694,20 @@ void sync_buffers(__dev_t dev)
 			if(first == buf) {
 				insert_on_dirty_list(buf);
 				buf->flags &= ~BUFFER_LOCKED;
-				flushed = 1;
+				if(buf->firstborn) {
+					buf->firstborn->sibslocked--;
+				}
 				break;
 			}
 			if(!dev || buf->dev == dev) {
 				if(sync_one_buffer(buf)) {
 					insert_on_dirty_list(buf);
 					buf->flags &= ~BUFFER_LOCKED;
+					if(buf->firstborn) {
+						buf->firstborn->sibslocked--;
+					}
 					continue;
 				}
-				flushed = 1;
 			} else {
 				if(!first) {
 					first = buf;
@@ -605,11 +715,12 @@ void sync_buffers(__dev_t dev)
 				insert_on_dirty_list(buf);
 			}
 			buf->flags &= ~BUFFER_LOCKED;
+			if(buf->firstborn) {
+				buf->firstborn->sibslocked--;
+			}
 		}
 	}
-	if(flushed) {
-		wakeup(&buffer_wait);
-	}
+	wakeup(&buffer_wait);
 	unlock_resource(&sync_resource);
 }
 
@@ -635,134 +746,109 @@ void invalidate_buffers(__dev_t dev)
 	/* FIXME: invalidate_pages(dev); */
 }
 
-static int reclaim_siblings(struct buffer *buf)
+static int reclaim_siblings(struct buffer *firstborn)
 {
-	struct buffer *orig, *first, *tmp;
+	struct buffer *buf, *tmp;
 	unsigned int flags;
 
-	orig = buf;
-	if(buf->firstborn) {
-		buf = buf->firstborn;
-	}
-	first = buf;
-	/* abort if one of the siblings is locked */
-	do {
-		if(buf != orig) {
-			if(buf->flags & BUFFER_LOCKED) {
-				return 1;
-			}
-		}
-		buf = buf->next_sibling;
-	} while(buf);
-
-	/* OK, all siblings are eligible to be freed up, let's lock them all */
+	/* all siblings can be freed; lock them all */
 	SAVE_FLAGS(flags); CLI();
-	buf = first;
+	buf = firstborn->next_sibling;
 	do {
-		if(buf != orig) {
-			buf->flags |= BUFFER_LOCKED;
-		}
+		buf->flags |= BUFFER_LOCKED;
 		buf = buf->next_sibling;
 	} while(buf);
 	RESTORE_FLAGS(flags);
 
-	/* now free them up */
-	buf = first;
+	/* now free them all */
+	buf = firstborn->next_sibling;
 	do {
-		if(buf == orig) {
-			buf = buf->next_sibling;
-			continue;
-		}
 		if(buf->flags & BUFFER_DIRTY) {
 			if(!sync_one_buffer(buf)) {
 				remove_from_dirty_list(buf);
 			} else {
-				/* FIXME: undo all locks and give up */
+				/* FIXME: undo all locks and abort */
+				printk("WARNING: %s(): pending to unlock all siblings!\n", __FUNCTION__);
+				return 1;
 			}
 		}
 		tmp = buf;
 		buf = buf->next_sibling;
 		remove_from_hash(tmp);
 		remove_from_free_list(tmp);
-		kstat.buffers_size -= tmp->size / 1024;
 		del_buffer_from_pool(tmp);
+		kstat.buffers_size -= tmp->size / 1024;
 	} while(buf);
 	return 0;
 }
 
 /*
- * When kernel runs out of pages, kswapd is awaken to call this function which
- * goes across the buffer cache, freeing up to NR_BUF_RECLAIM pages.
+ * When kernel runs out of pages, kswapd wakes up and calls this function
+ * to scan the buffer cache and free up to NR_BUF_RECLAIM pages.
  */
 int reclaim_buffers(void)
 {
 	struct buffer *buf;
-	int size, found, reclaimed;
+	int size, reclaimed;
 	unsigned int flags, mark;
 
-	found = reclaimed = 0;
-	size = BLKSIZE_1K;
+	if(!kstat.buffers_reclaimed) {
+		return 0;
+	}
+
+	reclaimed = 0;
 	mark = kstat.uptime;
+	STI();
 
 	/* iterate through all buffer sizes */
-	STI();
-	for(;;) {
-		if((buf = get_free_buffer(NO_GROW, size))) {
-			if(buf->mark == mark) {
-				SAVE_FLAGS(flags); CLI();
-				buf->flags &= ~BUFFER_LOCKED;
-				buf->mark = 0;
-				append_on_free_list(buf);
-				RESTORE_FLAGS(flags);
-				goto next;
+	for(size = BLKSIZE_1K; size <= PAGE_SIZE; size <<= 1) {
+		for(;;) {
+			if(!(buf = get_firstborn_buffer(size, mark))) {
+				break;
 			}
-			found++;
 			if(buf->flags & BUFFER_DIRTY) {
 				if(!sync_one_buffer(buf)) {
 					remove_from_dirty_list(buf);
 				}
 			}
-			if(reclaim_siblings(buf)) {
-				/*
-				 * If one of the siblings is not eligible to be
-				 * freed up, then we release this buffer without
-				 * calling brelse(), otherwise get_free_buffer()
-				 * will return the same buffer again.
-				 */
-				SAVE_FLAGS(flags); CLI();
-				buf->flags &= ~BUFFER_LOCKED;
-				buf->mark = mark;
-				append_on_free_list(buf);
-				RESTORE_FLAGS(flags);
-				continue;
+			if(buf->next_sibling) {
+				if(buf->sibslocked) {
+					SAVE_FLAGS(flags); CLI();
+					buf->flags &= ~BUFFER_LOCKED;
+					buf->mark = mark;
+					append_to_firstborn_list(buf);
+					append_on_free_list(buf);
+					RESTORE_FLAGS(flags);
+					wakeup(&buffer_wait);
+					continue;
+				}
+				if(reclaim_siblings(buf)) {
+					SAVE_FLAGS(flags); CLI();
+					buf->flags &= ~BUFFER_LOCKED;
+					buf->mark = mark;
+					append_to_firstborn_list(buf);
+					append_on_free_list(buf);
+					RESTORE_FLAGS(flags);
+					wakeup(&buffer_wait);
+					continue;
+				}
 			}
 			kfree((unsigned int)(buf->data) & PAGE_MASK);
 			remove_from_hash(buf);
-			kstat.buffers_size -= buf->size / 1024;
 			del_buffer_from_pool(buf);
+			kstat.buffers_size -= buf->size / 1024;
 			if(++reclaimed == NR_BUF_RECLAIM) {
-				break;
+				goto end;
 			}
-			continue;
-		}
-next:
-		size <<= 1;
-		if(size > PAGE_SIZE) {
-			if(!found) {
-				break;
-			}
-			size = BLKSIZE_1K;
-			found = 0;
 		}
 	}
-
-	if(reclaimed) {
-		wakeup(&get_free_buffer);
-		wakeup(&buffer_wait);
-	} else {
+end:
+	wakeup(&buffer_wait);
+	wakeup(&get_free_buffer);
+	if(!reclaimed) {
 		printk("WARNING: %s(): no more buffers to reclaim!\n", __FUNCTION__);
 	}
-	return reclaimed;
+	return kstat.buffers_reclaimed = reclaimed;
 }
 
 int kbdflushd(void)
@@ -785,6 +871,9 @@ int kbdflushd(void)
 				if(!(buf->flags & BUFFER_DIRTY)) {
 					printk("WARNING: %s(): a dirty buffer (dev %x, block %d, flags = %x) is not marked as dirty!\n", __FUNCTION__, buf->dev, buf->block, buf->flags);
 					buf->flags &= ~BUFFER_LOCKED;
+					if(buf->firstborn) {
+						buf->firstborn->sibslocked--;
+					}
 					continue;
 				}
 
@@ -792,6 +881,9 @@ int kbdflushd(void)
 					if(first == buf) {
 						insert_on_dirty_list(buf);
 						buf->flags &= ~BUFFER_LOCKED;
+						if(buf->firstborn) {
+							buf->firstborn->sibslocked--;
+						}
 						wakeup(&buffer_wait);
 						break;
 					}
@@ -802,10 +894,16 @@ int kbdflushd(void)
 				if(sync_one_buffer(buf)) {
 					insert_on_dirty_list(buf);
 					buf->flags &= ~BUFFER_LOCKED;
+					if(buf->firstborn) {
+						buf->firstborn->sibslocked--;
+					}
 					wakeup(&buffer_wait);
 					continue;
 				}
 				buf->flags &= ~BUFFER_LOCKED;
+				if(buf->firstborn) {
+					buf->firstborn->sibslocked--;
+				}
 				wakeup(&buffer_wait);
 				flushed++;
 
@@ -817,6 +915,7 @@ int kbdflushd(void)
 				}
 			}
 		}
+		wakeup(&buffer_wait);
 		unlock_resource(&sync_resource);
 	}
 }
@@ -826,6 +925,8 @@ void buffer_init(void)
 	buffer_table = NULL;
 	memset_b(buffer_head, 0, sizeof(buffer_head));
 	memset_b(buffer_dirty_head, 0, sizeof(buffer_dirty_head));
+	memset_b(buffer_firstborn_head, 0, sizeof(buffer_firstborn_head));
 	kstat.max_dirty_buffers = (kstat.max_buffers_size * BUFFER_DIRTY_RATIO) / 100;
 	memset_b(buffer_hash_table, 0, buffer_hash_table_size);
+	kstat.buffers_reclaimed = -1;
 }
