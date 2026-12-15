@@ -347,48 +347,46 @@ struct inode *iget(struct superblock *sb, __ino_t inode)
 		return NULL;
 	}
 
-	for(;;) {
-		if((i = search_inode_hash(sb->dev, inode))) {
-			SAVE_FLAGS(flags); CLI();
-			if(i->state & INODE_LOCKED) {
-				sleep(i, PROC_UNINTERRUPTIBLE);
-				RESTORE_FLAGS(flags);
-				continue;
-			}
-			if(i->mount_point) {
-				i = i->mount_point;
-			}
-			inode_lock(i);
-			if(!i->count) {
-				remove_from_free_list(i);
-			}
-			i->count++;
-			inode_unlock(i);
-			RESTORE_FLAGS(flags);
-			return i;
-		}
-
-		if(!(i = get_free_inode(GROW_IF_NEEDED))) {
-			printk("WARNING: %s(): no more inodes on free list!\n", __FUNCTION__);
-			return NULL;
-		}
-
+	while((i = search_inode_hash(sb->dev, inode))) {
 		SAVE_FLAGS(flags); CLI();
-		i->dev = i->rdev = sb->dev;
-		i->inode = inode;
-		i->sb = sb;
-		i->count = 1;
-		RESTORE_FLAGS(flags);
-		if(read_inode(i)) {
-			SAVE_FLAGS(flags); CLI();
-			i->count = 0;
-			insert_on_free_list(i);
+		if(i->state & INODE_LOCKED) {
+			sleep(i, PROC_UNINTERRUPTIBLE);
 			RESTORE_FLAGS(flags);
-			return NULL;
+			continue;
 		}
-		insert_to_hash(i);
+		if(i->mount_point) {
+			i = i->mount_point;
+		}
+		inode_lock(i);
+		if(!i->count) {
+			remove_from_free_list(i);
+		}
+		i->count++;
+		inode_unlock(i);
+		RESTORE_FLAGS(flags);
 		return i;
 	}
+
+	if(!(i = get_free_inode(GROW_IF_NEEDED))) {
+		printk("WARNING: %s(): no more inodes on free list!\n", __FUNCTION__);
+		return NULL;
+	}
+
+	SAVE_FLAGS(flags); CLI();
+	i->dev = i->rdev = sb->dev;
+	i->inode = inode;
+	i->sb = sb;
+	i->count = 1;
+	RESTORE_FLAGS(flags);
+	if(read_inode(i)) {
+		SAVE_FLAGS(flags); CLI();
+		i->count = 0;
+		insert_on_free_list(i);
+		RESTORE_FLAGS(flags);
+		return NULL;
+	}
+	insert_to_hash(i);
+	return i;
 }
 
 int bmap(struct inode *i, __off_t offset, int mode)
@@ -522,15 +520,11 @@ void reclaim_inodes(int buf_reclaimed)
 	}
 
 	reclaimed = 0;
-	for(;;) {
-		if((i = get_free_inode(NO_GROW))) {
-			SAVE_FLAGS(flags); CLI();
-			del_inode_from_pool(i);
-			RESTORE_FLAGS(flags);
-			if(++reclaimed == NR_INODE_RECLAIM) {
-				break;
-			}
-		} else {
+	while((i = get_free_inode(NO_GROW))) {
+		SAVE_FLAGS(flags); CLI();
+		del_inode_from_pool(i);
+		RESTORE_FLAGS(flags);
+		if(++reclaimed == NR_INODE_RECLAIM) {
 			break;
 		}
 		if(buf_reclaimed > 0) {
