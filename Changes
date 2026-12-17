@@ -1,3 +1,13 @@
+1.9.0 - DD-MMM-2027
+===================
+- Improved the buffer and inode cache, specially on systems with low memory.
+- Fixed memory-stat reporting after pressing Alt+SysRq+M to avoid dynamically
+  allocating the buffer, which could call sleep() when free memory was
+  critically low.
+- Fixed sleep() to detect if it was called within an IRQ context.
+- Fixed gbread() to return -1 if was unable to get a buffer.
+
+
 1.8.0 - 15-Nov-2026
 ===================
 - Added networking support by porting lwIP into the kernel's build. [#36]
