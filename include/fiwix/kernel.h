@@ -96,8 +96,9 @@ struct kernel_stat {
 	int max_dirty_buffers;		/* max. number of dirty buffers */
 	int dirty_buffers;		/* dirty buffers (in KB) */
 	int nr_dirty_buffers;		/* current dirty buffers */
+	int nr_firstborn_list;		/* num. of buffers in firstborn list */
+	int nr_reclaimed_list;		/* num. of buffers in reclaimed list */
 	unsigned int random_seed;	/* next random seed */
-	int buffers_reclaimed;		/* last number of buffers reclaimed */
 	int inodes_reclaimed;		/* last number of inodes reclaimed */
 	int nr_flocks;			/* current allocated file locks */
 

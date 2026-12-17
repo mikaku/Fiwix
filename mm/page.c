@@ -159,7 +159,6 @@ struct page *get_free_page(void)
 	unsigned int flags;
 	struct page *pg;
 
-repeat:
 	/* if the number of pages is low then reclaim some buffers */
 	if(kstat.free_pages <= kstat.min_free_pages) {
 		/* reclaim memory from buffer cache */
@@ -168,20 +167,11 @@ repeat:
 			sleep(&get_free_page, PROC_UNINTERRUPTIBLE);
 			if(!kstat.free_pages) {
 				/* definitely out of memory! (no more pages) */
+				printk("kstat.buffers_size=%d, kstat.free_pages=%d\n", kstat.buffers_size, kstat.free_pages);
+				printk("kstat.nr_buffers=%d, kstat.nr_firstborn_list=%d, kstat.nr_reclaimed_list=%d\n", kstat.nr_buffers, kstat.nr_firstborn_list, kstat.nr_reclaimed_list);
 				printk("WARNING: %s(): out of memory and swapping is not implemented yet, sorry.\n", __FUNCTION__);
 				printk("%s(): pid %d ran out of memory. OOM killer needed!\n", __FUNCTION__, current->pid);
 				return NULL;
-			}
-		}
-		/* this reduces the number of iterations */
-		if(kstat.min_free_pages > NR_BUF_RECLAIM) {
-			kstat.min_free_pages -= NR_BUF_RECLAIM;
-		}
-	} else {
-		/* recalculate if free memory is back to normal levels */
-		if(kstat.min_free_pages <= NR_BUF_RECLAIM) {
-			if(kstat.free_pages > NR_BUF_RECLAIM) {
-				kstat.min_free_pages = (kstat.total_mem_pages * FREE_PAGES_RATIO) / 100;
 			}
 		}
 	}

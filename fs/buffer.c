@@ -33,6 +33,7 @@ struct buffer **buffer_hash_table;
 struct buffer *buffer_head[4];			/* heads of free list */
 struct buffer *buffer_dirty_head[4];		/* heads of dirty list */
 struct buffer *buffer_firstborn_head[4];	/* heads of firstborn list */
+struct buffer *buffer_reclaimed_head[4];	/* heads of reclaimed list */
 
 static struct resource sync_resource = { 0, 0 };
 
@@ -53,10 +54,6 @@ static struct buffer *add_buffer_to_pool(void)
 	}
 	buffer_table->prev = buf;
 	kstat.nr_buffers++;
-	/* now this buffer can be reclaimed */
-	if(!kstat.buffers_reclaimed) {
-		kstat.buffers_reclaimed = -1;
-	}
 	return buf;
 }
 
@@ -211,6 +208,7 @@ static void append_to_firstborn_list(struct buffer *buf)
 		h->prev_firstborn->next_firstborn = buf;
 	}
 	h->prev_firstborn = buf;
+	kstat.nr_firstborn_list++;
 }
 
 static void remove_from_firstborn_list(struct buffer *buf)
@@ -240,6 +238,59 @@ static void remove_from_firstborn_list(struct buffer *buf)
 		buffer_firstborn_head[index] = buf->next_firstborn;
 	}
 	buf->prev_firstborn = buf->next_firstborn = NULL;
+	kstat.nr_firstborn_list--;
+}
+
+static void insert_on_reclaimed_list(struct buffer *buf)
+{
+	struct buffer *h;
+	int index;
+
+	index = BUFHEAD_INDEX(buf->size);
+	h = buffer_reclaimed_head[index];
+
+	if(buf->prev_reclaimed || buf->next_reclaimed) {
+		return;
+	}
+	if(!h) {
+		buffer_reclaimed_head[index] = buf;
+		h = buffer_reclaimed_head[index];
+	} else {
+		buf->prev_reclaimed = h->prev_reclaimed;
+		h->prev_reclaimed->next_reclaimed = buf;
+	}
+	h->prev_reclaimed = buf;
+	kstat.nr_reclaimed_list++;
+}
+
+static void remove_from_reclaimed_list(struct buffer *buf)
+{
+	struct buffer *h;
+	int index;
+
+	index = BUFHEAD_INDEX(buf->size);
+	h = buffer_reclaimed_head[index];
+
+	if(!h) {
+		return;
+	}
+
+	if(buf->next_reclaimed) {
+		buf->next_reclaimed->prev_reclaimed = buf->prev_reclaimed;
+	}
+	if(buf->prev_reclaimed) {
+		if(buf != h) {
+			buf->prev_reclaimed->next_reclaimed = buf->next_reclaimed;
+		}
+	}
+	if(!buf->next_reclaimed) {
+		h->prev_reclaimed = buf->prev_reclaimed;
+	}
+	if(buf == h) {
+		buffer_reclaimed_head[index] = buf->next_reclaimed;
+	}
+	buf->prev_reclaimed = buf->next_reclaimed = NULL;
+	kstat.nr_reclaimed_list--;
 }
 
 static void insert_on_free_list(struct buffer *buf)
@@ -272,7 +323,7 @@ static void insert_on_free_list(struct buffer *buf)
 	h->prev_free = buf;
 }
 
-static void append_on_free_list(struct buffer *buf)
+static void append_to_free_list(struct buffer *buf)
 {
 	struct buffer *h;
 	int index;
@@ -325,11 +376,10 @@ static void buffer_wait(struct buffer *buf)
 
 	for(;;) {
 		SAVE_FLAGS(flags); CLI();
-		if(buf->flags & BUFFER_LOCKED) {
-			sleep(&buffer_wait, PROC_UNINTERRUPTIBLE);
-		} else {
+		if(!(buf->flags & BUFFER_LOCKED)) {
 			break;
 		}
+		sleep(&buffer_wait, PROC_UNINTERRUPTIBLE);
 		RESTORE_FLAGS(flags);
 	}
 	buf->flags |= BUFFER_LOCKED;
@@ -341,44 +391,67 @@ static void buffer_wait(struct buffer *buf)
 
 static struct buffer *create_buffers(int size)
 {
-	struct buffer *buf, *prev, *first;
+	struct buffer *buf, *prev, *first, *sib;
 	char *data;
-	int n;
+	int n, index;
 
 	if(!(data = (char *)kmalloc(PAGE_SIZE))) {
 		printk("%s(): returning NULL\n", __FUNCTION__);
 		return NULL;
 	}
 
-	buf = prev = first = NULL;
-	for(n = 0; n < (PAGE_SIZE / size); n++) {
-		if(!(buf = add_buffer_to_pool())) {
-			if(!n) {
-				kfree((unsigned int)data);
-				return NULL;
+	index = BUFHEAD_INDEX(size);
+
+	if(!(buf = buffer_reclaimed_head[index])) {
+		prev = first = NULL;
+		for(n = 0; n < (PAGE_SIZE / size); n++) {
+			if(!(buf = add_buffer_to_pool())) {
+				if(!n) {
+					kfree((unsigned int)data);
+					return NULL;
+				}
+				break;
 			}
-			break;
+			if(prev) {
+				prev->next_sibling = buf;
+				brelse(prev);
+			}
+			buf->data = data + (n * size);
+			buf->size = size;
+			buf->firstborn = first;
+			kstat.buffers_size += size / 1024;
+			prev = buf;
+			if(!first) {
+				first = buf;
+				append_to_firstborn_list(buf);
+			}
 		}
-		if(prev) {
-			prev->next_sibling = buf;
-			brelse(prev);
+		buf = buf ? buf : prev;
+		if(buf) {
+			buf->flags = BUFFER_LOCKED;
+			if(buf->firstborn) {
+				buf->firstborn->sibslocked++;
+			}
 		}
-		buf->data = data + (n * size);
-		buf->size = size;
-		buf->firstborn = first;
-		kstat.buffers_size += size / 1024;
-		prev = buf;
-		if(!first) {
-			first = buf;
-			append_to_firstborn_list(buf);
+	} else {
+		if(buf->data) {		/* FIXME: delete */
+			PANIC("buf has DATA???\n");
 		}
-	}
-	buf = buf ? buf : prev;
-	if(buf) {
-		buf->flags |= BUFFER_LOCKED;
-		if(buf->firstborn) {
-			buf->firstborn->sibslocked++;
+		buf->mark = 0;
+		buf->sibslocked = 0;
+		sib = buf;
+		for(n = 0; n < (PAGE_SIZE / size); n++) {
+			sib->data = data + (n * size);
+			kstat.buffers_size += size / 1024;
+			sib->flags = 0;
+			if(sib->firstborn) {
+				brelse(sib);
+			}
+			sib = sib->next_sibling;
 		}
+		remove_from_reclaimed_list(buf);
+		append_to_firstborn_list(buf);
+		buf->flags = BUFFER_LOCKED;
 	}
 	return buf;
 }
@@ -399,8 +472,10 @@ static struct buffer *get_free_buffer(int mode, int size)
 	 */
 	if(!buf || (buf && buf->dev)) {
 		if(mode == GROW_IF_NEEDED) {
-			if((buf = create_buffers(size))) {
-				return buf;
+			if(kstat.buffers_size < kstat.max_buffers_size) {
+				if((buf = create_buffers(size))) {
+					return buf;
+				}
 			}
 		}
 	}
@@ -412,11 +487,10 @@ static struct buffer *get_free_buffer(int mode, int size)
 			RESTORE_FLAGS(flags);
 			return NULL;
 		}
-		if(buf->flags & BUFFER_LOCKED) {
-			sleep(&buffer_wait, PROC_UNINTERRUPTIBLE);
-		} else {
+		if(!(buf->flags & BUFFER_LOCKED)) {
 			break;
 		}
+		sleep(&buffer_wait, PROC_UNINTERRUPTIBLE);
 		RESTORE_FLAGS(flags);
 	}
 
@@ -445,11 +519,10 @@ static struct buffer *get_dirty_buffer(int size)
 			RESTORE_FLAGS(flags);
 			return NULL;
 		}
-		if(buf->flags & BUFFER_LOCKED) {
-			sleep(&buffer_wait, PROC_UNINTERRUPTIBLE);
-		} else {
+		if(!(buf->flags & BUFFER_LOCKED)) {
 			break;
 		}
+		sleep(&buffer_wait, PROC_UNINTERRUPTIBLE);
 		RESTORE_FLAGS(flags);
 	}
 
@@ -466,10 +539,11 @@ static struct buffer *get_dirty_buffer(int size)
 static struct buffer *get_firstborn_buffer(int size, int mark)
 {
 	unsigned int flags;
-	struct buffer *buf;
+	struct buffer *buf, *first;
 	int index;
 
 	index = BUFHEAD_INDEX(size);
+	first = NULL;
 
 	for(;;) {
 		SAVE_FLAGS(flags); CLI();
@@ -486,8 +560,15 @@ static struct buffer *get_firstborn_buffer(int size, int mark)
 		if(!(buf->flags & BUFFER_LOCKED)) {
 			break;
 		}
+		remove_from_firstborn_list(buf);
+		append_to_firstborn_list(buf);
 		RESTORE_FLAGS(flags);
-		return NULL;
+		if(first == buf) {
+			return NULL;
+		}
+		if(!first) {
+			first = buf;
+		}
 	}
 	remove_from_firstborn_list(buf);
 	remove_from_free_list(buf);
@@ -746,10 +827,41 @@ void invalidate_buffers(__dev_t dev)
 	/* FIXME: invalidate_pages(dev); */
 }
 
+/* delete reclaimed buffers from pool */
+static void delete_buffers(void)
+{
+	struct buffer *buf, *sib, *tmp;
+	int size, index, deleted;
+
+	deleted = 0;
+
+	/* iterate through all buffer sizes */
+	for(size = BLKSIZE_1K; size <= PAGE_SIZE; size <<= 1) {
+		index = BUFHEAD_INDEX(size);
+		while((buf = buffer_reclaimed_head[index])) {
+			sib = buf->next_sibling;
+			while(sib) {
+				tmp = sib;
+				sib = sib->next_sibling;
+				del_buffer_from_pool(tmp);
+			}
+			remove_from_reclaimed_list(buf);
+			del_buffer_from_pool(buf);
+			if(++deleted == NR_BUF_DELETE) {
+				goto end;
+			}
+		}
+	}
+end:
+	if(!deleted) {
+		printk("WARNING: %s(): no more buffers to delete!\n", __FUNCTION__);
+	}
+}
+
 static int reclaim_siblings(struct buffer *firstborn)
 {
-	struct buffer *buf, *tmp;
 	unsigned int flags;
+	struct buffer *buf;
 
 	/* all siblings can be freed; lock them all */
 	SAVE_FLAGS(flags); CLI();
@@ -764,20 +876,18 @@ static int reclaim_siblings(struct buffer *firstborn)
 	buf = firstborn->next_sibling;
 	do {
 		if(buf->flags & BUFFER_DIRTY) {
-			if(!sync_one_buffer(buf)) {
-				remove_from_dirty_list(buf);
-			} else {
+			if(sync_one_buffer(buf)) {
 				/* FIXME: undo all locks and abort */
 				printk("WARNING: %s(): pending to unlock all siblings!\n", __FUNCTION__);
 				return 1;
 			}
+			remove_from_dirty_list(buf);
 		}
-		tmp = buf;
+		buf->data = NULL;	/* FIXME: delete */
+		remove_from_hash(buf);
+		remove_from_free_list(buf);
+		kstat.buffers_size -= buf->size / 1024;
 		buf = buf->next_sibling;
-		remove_from_hash(tmp);
-		remove_from_free_list(tmp);
-		del_buffer_from_pool(tmp);
-		kstat.buffers_size -= tmp->size / 1024;
 	} while(buf);
 	return 0;
 }
@@ -792,32 +902,31 @@ int reclaim_buffers(void)
 	int size, reclaimed;
 	unsigned int flags, mark;
 
-	if(!kstat.buffers_reclaimed) {
+	if(!kstat.nr_buffers && !kstat.nr_firstborn_list && !kstat.nr_reclaimed_list) {
+		wakeup(&buffer_wait);
+		wakeup(&get_free_buffer);
 		return 0;
 	}
 
 	reclaimed = 0;
-	mark = kstat.uptime;
+	mark = kstat.ticks;
 	STI();
 
 	/* iterate through all buffer sizes */
 	for(size = BLKSIZE_1K; size <= PAGE_SIZE; size <<= 1) {
-		for(;;) {
-			if(!(buf = get_firstborn_buffer(size, mark))) {
-				break;
-			}
+		while((buf = get_firstborn_buffer(size, mark))) {
 			if(buf->flags & BUFFER_DIRTY) {
 				if(!sync_one_buffer(buf)) {
 					remove_from_dirty_list(buf);
 				}
 			}
+			buf->mark = mark;
 			if(buf->next_sibling) {
 				if(buf->sibslocked) {
 					SAVE_FLAGS(flags); CLI();
 					buf->flags &= ~BUFFER_LOCKED;
-					buf->mark = mark;
 					append_to_firstborn_list(buf);
-					append_on_free_list(buf);
+					append_to_free_list(buf);
 					RESTORE_FLAGS(flags);
 					wakeup(&buffer_wait);
 					continue;
@@ -825,17 +934,17 @@ int reclaim_buffers(void)
 				if(reclaim_siblings(buf)) {
 					SAVE_FLAGS(flags); CLI();
 					buf->flags &= ~BUFFER_LOCKED;
-					buf->mark = mark;
 					append_to_firstborn_list(buf);
-					append_on_free_list(buf);
+					append_to_free_list(buf);
 					RESTORE_FLAGS(flags);
 					wakeup(&buffer_wait);
 					continue;
 				}
 			}
 			kfree((unsigned int)(buf->data) & PAGE_MASK);
+			buf->data = NULL;	/* FIXME: delete */
+			insert_on_reclaimed_list(buf);
 			remove_from_hash(buf);
-			del_buffer_from_pool(buf);
 			kstat.buffers_size -= buf->size / 1024;
 			if(++reclaimed == NR_BUF_RECLAIM) {
 				goto end;
@@ -843,12 +952,14 @@ int reclaim_buffers(void)
 		}
 	}
 end:
+	if(reclaimed < NR_BUF_RECLAIM) {
+		if(kstat.nr_reclaimed_list) {
+			delete_buffers();
+		}
+	}
 	wakeup(&buffer_wait);
 	wakeup(&get_free_buffer);
-	if(!reclaimed) {
-		printk("WARNING: %s(): no more buffers to reclaim!\n", __FUNCTION__);
-	}
-	return kstat.buffers_reclaimed = reclaimed;
+	return reclaimed;
 }
 
 int kbdflushd(void)
@@ -926,7 +1037,7 @@ void buffer_init(void)
 	memset_b(buffer_head, 0, sizeof(buffer_head));
 	memset_b(buffer_dirty_head, 0, sizeof(buffer_dirty_head));
 	memset_b(buffer_firstborn_head, 0, sizeof(buffer_firstborn_head));
+	memset_b(buffer_reclaimed_head, 0, sizeof(buffer_reclaimed_head));
 	kstat.max_dirty_buffers = (kstat.max_buffers_size * BUFFER_DIRTY_RATIO) / 100;
 	memset_b(buffer_hash_table, 0, buffer_hash_table_size);
-	kstat.buffers_reclaimed = -1;
 }

@@ -40,6 +40,8 @@ struct buffer {
 	struct buffer *next_sibling;
 	struct buffer *prev_firstborn;
 	struct buffer *next_firstborn;
+	struct buffer *prev_reclaimed;
+	struct buffer *next_reclaimed;
 };
 extern struct buffer *buffer_table;
 extern struct buffer **buffer_hash_table;

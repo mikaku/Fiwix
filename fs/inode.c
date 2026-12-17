@@ -533,9 +533,6 @@ void reclaim_inodes(int buf_reclaimed)
 			}
 		}
 	}
-	if(!reclaimed) {
-		printk("WARNING: %s(): no more inodes to reclaim!\n", __FUNCTION__);
-	}
 	kstat.inodes_reclaimed = reclaimed;
 }
 
