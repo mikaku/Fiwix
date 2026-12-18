@@ -56,6 +56,7 @@
 #define CONS_KEYS	0x500
 #define SHIFT_KEYS	0x700
 #define META_KEYS	0x800
+#define ASCII_KEYS	0x900
 #define LETTER_KEYS	0xB00
 
 #define CR		(0x01 + SPEC_KEYS)

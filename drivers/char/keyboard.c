@@ -64,6 +64,7 @@ static int sysrq_op = 0;
 static unsigned char kb_identify[2] = {0, 0};
 static unsigned char is_ps2 = 0;
 static unsigned char orig_scan_set = 0;
+static unsigned char ascii = 0;
 volatile unsigned char ack = 0;
 
 static char do_switch_console = -1;
@@ -72,6 +73,7 @@ static unsigned char do_setleds = 0;
 static unsigned char do_tty_stop = 0;
 static unsigned char do_tty_start = 0;
 static unsigned char do_sysrq = 0;
+static unsigned char do_ascii = 0;
 
 char ctrl_alt_del = 1;
 char any_key_to_reboot = 0;
@@ -327,6 +329,9 @@ void irq_keyboard(int num, struct sigcontext *sc)
 				if(!extkey) {
 					alt = 0;
 					altsysrq = 0;
+					if(ascii) {
+						do_ascii = ascii;
+					}
 				} else {
 					altgr = 0;
 				}
@@ -430,21 +435,17 @@ void irq_keyboard(int num, struct sigcontext *sc)
 		do_switch_console = key - CONS_KEYS;
 		return;
 	}
-
 	if(shift && (key == PGUP)) {
 		do_buf_scroll = SCROLL_UP;
 		return;
 	}
-
 	if(shift && (key == PGDN)) {
 		do_buf_scroll = SCROLL_DOWN;
 		return;
 	}
-
 	if(extkey && (scode == SLASH_NPAD)) {
 		key = SLASH;
 	}
-
 	if(any_key_to_reboot) {
 		reboot();
 	}
@@ -486,6 +487,10 @@ void irq_keyboard(int num, struct sigcontext *sc)
 			}
 			break;
 
+		case ASCII_KEYS:
+			ascii = (ascii * 10) + (pad_chars[c] - 48);
+			break;
+
 		case DEAD_KEYS:
 			if(!deadkey) {
 				switch(c) {
@@ -515,7 +520,6 @@ void irq_keyboard(int num, struct sigcontext *sc)
 			c = diacr_chars[c];
 			deadkey = 0;
 			putc(tty, c);
-
 			break;
 
 		case META_KEYS:
@@ -582,31 +586,30 @@ void irq_keyboard_bh(struct sigcontext *sc)
 		do_switch_console = -1;
 		vconsole_select(value);
 	}
-
 	if(do_buf_scroll) {
 		value = do_buf_scroll;
 		do_buf_scroll = 0;
 		video.buf_scroll(vc, value);
 	}
-
 	if(do_setleds) {
 		do_setleds = 0;
 		set_leds(vc->led_status);
 	}
-
 	if(do_tty_start) {
 		do_tty_start = do_tty_stop = 0;
 		tty->start(tty);
 	}
-
 	if(do_tty_stop) {
 		do_tty_start = do_tty_stop = 0;
 		tty->stop(tty);
 	}
-
 	if(do_sysrq) {
 		do_sysrq = 0;
 		sysrq(sysrq_op);
+	}
+	if(do_ascii) {
+		putc(tty, do_ascii);
+		ascii = do_ascii = 0;
 	}
 
 	for(tty = tty_table; tty; tty = tty->next) {
