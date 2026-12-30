@@ -44,8 +44,8 @@ int sys_msgrcv(int msqid, void *msgp, __size_t msgsz, int msgtyp, int msgflg)
 		return -EINVAL;
 	}
 	found = 0;
-	mprev = NULL;
 	for(;;) {
+		mprev = NULL;
 		if(!ipc_has_perms(&mq->msg_perm, IPC_R)) {
 			return -EACCES;
 		}
