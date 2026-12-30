@@ -477,7 +477,7 @@ void timer_init(void)
 	}
 	callout_head = NULL;
 
-	printk("clock     -                 %d\ttype=PIT Hz=%d\n", TIMER_IRQ, HZ);
+	printk("clock     0x%04x-0x%04x     %d\ttype=PIT Hz=%d\n", CHANNEL0, MODEREG, TIMER_IRQ, HZ);
 	if(!register_irq(TIMER_IRQ, &irq_config_timer)) {
 		enable_irq(TIMER_IRQ);
 	}
