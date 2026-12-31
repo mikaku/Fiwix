@@ -1,11 +1,19 @@
 1.9.0 - DD-MMM-2027
 ===================
+- Added support to get the ASCII character by holding the Alt key and then
+  typing a number on the keyboard's numeric keypad that identifies the
+  character. Any number greater than 255 produces the same result as that number
+  modulo 256.
 - Improved the buffer and inode cache, specially on systems with low memory.
 - Fixed memory-stat reporting after pressing Alt+SysRq+M to avoid dynamically
-  allocating the buffer, which could call sleep() when free memory was
-  critically low.
+  allocating the buffer, which could call sleep() during an IRQ context when
+  free memory was critically low.
 - Fixed sleep() to detect if it was called within an IRQ context.
-- Fixed gbread() to return -1 if was unable to get a buffer.
+- Fixed gbread() to return -1 if it was unable to obtain a buffer.
+- Fixed a bug in sys_msgrcv() that caused an infinite loop.
+- Fixed a bug in bread_page() that could cause a kernel crash in very low-memory
+  conditions.
+- Small fixes and improvements, code cleanup and cosmetic changes.
 
 
 1.8.0 - 15-Nov-2026
