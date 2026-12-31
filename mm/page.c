@@ -405,7 +405,7 @@ int bread_page(struct page *pg, struct inode *i, __off_t offset, char prot, char
 			}
 			size_read += br->size;
 		}
-		if(br->block) {
+		if(br->buffer) {
 			brelse(br->buffer);
 		}
 		tmp = br->next_group;
